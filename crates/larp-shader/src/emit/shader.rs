@@ -37,6 +37,12 @@ pub const SLOT_STRIDES: u8 = 255;
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// Sentinel written into [`SLOT_STRIDES`] (`t255`) for a constant buffer view
+/// (`View::Constant`), distinguishing a genuine CBV from a non-buffer / null /
+/// texture slot (`0`) in shaders that index `ResourceHeap`. Fits inside
+/// [`VIEW_STRIDE_BITS`] so [`VIEW_INTEGER`] / [`VIEW_SIGNED`] stay clear and
+/// `slot_stride()` preserves it verbatim (real buffer strides are at most 2048).
+pub const SLOT_STRIDE_CBV: u32 = VIEW_STRIDE_BITS;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) move the
 /// channels' low 16 bits, not halves converted to and from floats (the

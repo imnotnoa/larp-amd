@@ -38,12 +38,15 @@
 //!
 //! The same wait keeps the host slot: a slot freed while it showed a texture
 //! of `crate::texevents`' registry keeps showing it while the slot waits here
-//! (`crate::texevents::freed_held`), for the lists above, which may run up to
-//! the push. Just before the push [`send`] ends that hold, and the host slot
-//! is made from its record, null (`crate::texevents::slot_returning`): after
-//! the push the pool may give the slot to a view on any thread at once, and
-//! that view's making must find the hold over. So no record is ever written
-//! in a slot whose hold stands, and one clock, this module's, ends both.
+//! (`crate::texevents::freed_held`), and buffer and other non-registry slots
+//! likewise keep their host descriptor, kept resource, and stride entry while
+//! waiting (`waits`), for the lists above, which may run up to the push. Just
+//! before the push [`send`] ends both holds, and the host slot is made from
+//! its record, null (`crate::texevents::slot_returning`,
+//! `crate::descriptor::view_slot_returning`): after the push the pool may give
+//! the slot to a view on any thread at once, and that view's making must find
+//! the hold over. So no record is ever written in a slot whose hold stands,
+//! and one clock, this module's, ends both.
 //!
 //! The pool has no count of its own and `desc_view_pool_alloc` returns 0
 //! from an empty list, untested by its callers. More than [`LIMIT`] slots
@@ -54,7 +57,7 @@
 //! compare-and-exchange loop on the pool's globals and may run on any
 //! thread.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
@@ -146,24 +149,34 @@ const PUSHED: usize = 1;
 const EARLY: usize = 2;
 const WAITED_FRAMES: usize = 3;
 /// Host slots made null while their slot waits here: of texture and other
-/// views (must be 0: `crate::texevents::freed_held` keeps a registry
-/// texture's), of buffer views (the draws' pass over the buffer views picked
-/// by index, `crate::draw`, looks at a freed one again and makes it null).
+/// views (must be 0: `crate::texevents::freed_held` and [`waits`] keep them
+/// until [`send`]), and of buffer views (expected 0: [`waits`] keeps freed
+/// buffer slots intact while in-flight lists may still read them).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const NULLED_WAITING: usize = 4;
 const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
-/// Diagnostics: the slots in [`QUEUE`], by their record's address, for
-/// [`nulled`].
-#[cfg(feature = "diagnostics")]
-static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+/// The slots in [`QUEUE`], by their record's address, so host descriptor
+/// mirroring keeps showing a freed slot's view (including buffer views) until
+/// [`send`] finishes waiting for in-flight GPU submissions.
+static WAITING: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+/// Fast-path count of entries in [`WAITING`] to avoid locking when empty.
+static WAITING_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// Diagnostics: whether the slot at `slot` (its record's address) waits
-/// here for its push.
-#[cfg(feature = "diagnostics")]
+/// Whether the `desc_view_pool_free` detour is installed and holding freed
+/// view slots back until in-flight GPU work finishes.
+pub(crate) fn active() -> bool {
+    PUSH.load(Relaxed) != 0
+}
+
+/// Whether the slot at `slot` (its record's address) waits here for its push
+/// back to the title's pool.
 pub(crate) fn waits(slot: u64) -> bool {
+    if WAITING_COUNT.load(Acquire) == 0 {
+        return false;
+    }
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
 }
 
@@ -177,6 +190,17 @@ pub fn placed(push: usize) {
 /// slot goes back to the title's pool when no list in flight can name it
 /// (module comment). The slots that can go back now do.
 pub fn defer(slot: u64) {
+    // Register in WAITING before clearing the record's tag word so a concurrent
+    // HostHeap::make_from that sees tag == 0 always observes waits(slot) == true
+    // and preserves the live host descriptor until in-flight GPU work finishes.
+    if WAITING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(slot)
+    {
+        WAITING_COUNT.fetch_add(1, Release);
+    }
     // A write of the record, counted as the layer's writes are
     // (`crate::descriptor::writing`).
     {
@@ -187,8 +211,6 @@ pub fn defer(slot: u64) {
         unsafe { (slot as *mut u32).write_unaligned(0) };
     }
     FRAME[DEFERRED].fetch_add(1, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
     let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -252,17 +274,19 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         return;
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        for &slot in &ready {
-            w.remove(&slot);
-        }
-    }
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
     for slot in ready {
+        if WAITING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .is_some_and(|w| w.remove(&slot))
+        {
+            WAITING_COUNT.fetch_sub(1, Release);
+        }
         // Before the push: once the pool has the slot, a view written there
         // on another thread is made at once and must find no hold.
         crate::texevents::slot_returning(slot);
