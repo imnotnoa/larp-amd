@@ -238,6 +238,19 @@ fn same_key(bound: u8, held: u8) -> bool {
         )
 }
 
+/// Whether `key` is the key a `bindings.ini` binding `bound` names. A key at one of the
+/// table's letter places is read by its place only ([`pad_key`]): on AZERTY the key printed Q
+/// sits at the US A place and is A, not also the Q a binding like `RB = Q` names (issue 741:
+/// moving left took cover too). Other keys (M, V, G, ...) by the layout's virtual key, and
+/// Shift, Ctrl and Alt either side ([`same_key`]).
+fn binding_held(bound: u8, key: &KeyState) -> bool {
+    if LETTER_POSITIONS.iter().any(|(scan, _)| *scan == key.scan_code) {
+        pad_key(key) == bound
+    } else {
+        same_key(bound, key.virtual_key)
+    }
+}
+
 const BUTTON_NAMES: &[(&str, u32)] = &[
     ("A", A),
     ("B", B),
@@ -529,7 +542,7 @@ pub fn printed_letters() -> [u8; 26] {
 fn bound_only_pad(keys: &[KeyState], b: &Bindings, driving: bool) -> PadState {
     let held = |vk: u8| {
         keys.iter()
-            .any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key))
+            .any(|k| binding_held(vk, k))
     };
     let axis = |i: usize| -> f32 {
         if b.axes[i].iter().any(|&vk| held(vk)) {
@@ -586,7 +599,7 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     let buttons = b.buttons.iter().fold(buttons, |all, &(vk, bit)| {
         if keys
             .iter()
-            .any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key))
+            .any(|k| binding_held(vk, k))
         {
             all | bit
         } else {
@@ -946,6 +959,18 @@ mod tests {
         // Space is A in the table and X in the file: X alone.
         let pad = stand_in_pad(&held(&[0x20]), VehicleSeat::None);
         assert_eq!(pad.buttons, X);
+    }
+
+    #[test]
+    fn azerty_keys_match_bindings_by_place_only() {
+        let key = |scan_code, vk: u8| KeyState { scan_code, virtual_key: vk, ..Default::default() };
+        // AZERTY: printed Q at the US A place, printed A at the US Q place.
+        assert!(binding_held(b'A', &key(0x1E, b'Q')));
+        assert!(!binding_held(b'Q', &key(0x1E, b'Q')));
+        assert!(binding_held(b'Q', &key(0x10, b'A')));
+        // A letter outside the places goes by what the layout prints; Shift either side.
+        assert!(binding_held(b'M', &key(0x27, b'M')));
+        assert!(binding_held(0x10, &key(0x2A, 0xA0)));
     }
 
     #[test]

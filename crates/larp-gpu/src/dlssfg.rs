@@ -2017,6 +2017,13 @@ fn shown_pacing() {
     let over = |ms: u32| times.iter().filter(|&&t| t > ms * 1000).count();
     let late = LATE.load(Relaxed);
     let dropped = DROPPED.load(Relaxed);
+    // The counts since the last line. [`line`] takes the same counters back to 0 every five
+    // seconds, so a count below the one logged last was taken in between: all of it is new
+    // (before, the difference wrapped to 18446744073709551608 and the like, issue 628).
+    let since = |now: u64, logged: &AtomicU64| {
+        let before = logged.swap(now, Relaxed);
+        if now >= before { now - before } else { now }
+    };
     tracing::info!(
         "frame generation: pictures shown {:.1} a second; between them shortest {:.1} ms, median {:.1}, 95th \
          percentile {:.1}, longest {:.1}; {} of {} under 8 ms, {} over 25 ms; {} of the title's own shown late, {} \
@@ -2029,8 +2036,8 @@ fn shown_pacing() {
         under(8),
         times.len(),
         over(25),
-        late.wrapping_sub(LATE_LOGGED.swap(late, Relaxed)),
-        dropped.wrapping_sub(DROPPED_LOGGED.swap(dropped, Relaxed)),
+        since(late, &LATE_LOGGED),
+        since(dropped, &DROPPED_LOGGED),
     );
 }
 

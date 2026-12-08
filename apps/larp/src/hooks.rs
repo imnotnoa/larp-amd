@@ -127,9 +127,15 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     }
     // Non-16:9 ultrawide output (e.g. 3440x1440): apply Hor+ display mode,
     // aspect ratio, pool-check, UI-root scaling, and pause-map cursor patches.
+    // Series X's 64 MiB pool holds two ultrawide targets as they are. Series S's
+    // 82 MiB holds its two 4K legacy surfaces and two 1080p targets, not two
+    // ultrawide ones (3440x1440: 2 x 21 MiB more, the title stops with int3 at
+    // System Init, issues 565 and 642): on S the pool grows below, as for any size.
     if crate::ultrawide::is_non_16_9(w, h) {
         crate::ultrawide::apply(base, series_s, (w, h));
-        return;
+        if !series_s {
+            return;
+        }
     }
     // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
     if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {

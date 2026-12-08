@@ -2023,6 +2023,18 @@ fn create() -> windows::core::Result<Host> {
         let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
         let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        // Under Wine (Proton, vkd3d-proton on RADV) an AMD card's lists of `LARP_NO_LIVE_QUADS`
+        // (the default one and the learned one) work around Windows' driver compiler, which is
+        // not there; their form shows coloured spots on lights and glass (issue 632; upstream
+        // larpcity/larp issue 1087 took them off under Wine too). Unset there means off, before
+        // the first translation reads it. Set here, not in larp-shader, so that the shader cache
+        // keys of Windows stay as they were.
+        if is_amd && on_wine() && std::env::var_os("LARP_NO_LIVE_QUADS").is_none() {
+            // (Inside this function's unsafe block: set once while the host device is made, before
+            // any translation reads it, as `pipeline::blobs` sets VKD3D_CONFIG.)
+            std::env::set_var("LARP_NO_LIVE_QUADS", "0");
+            tracing::info!("Wine: the AMD lists of LARP_NO_LIVE_QUADS are off (set LARP_NO_LIVE_QUADS to take them)");
+        }
         // The RX 6000 workarounds (AMD RDNA 2 under Windows): by the card's generation, its PCI
         // device id (`crate::amdgen`), where the table knows it; else by what the driver lacks:
         // byte offset views (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see
@@ -9121,6 +9133,13 @@ impl Host {
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
     }
 
+    /// The graphics queue goes behind every copy sent to the copy queue so far, before tile
+    /// mappings of the pieces' buffers, which the copy queue writes (`crate::sparse::send`,
+    /// under the submission lock).
+    pub(crate) fn tiles_behind_copies(&self) {
+        self.behind_copies(crate::queues::GRAPHICS);
+    }
+
     /// A send mapped chunks of the pieces' buffers on the graphics queue
     /// (`crate::sparse::send`, under the submission lock): a fence of
     /// their own is signalled behind them there, for the copy queue
@@ -13618,12 +13637,35 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
+            // Intel's swap chain is told the HUD-less picture's state as a legacy one (COPY_SOURCE) and moves it with
+            // legacy barriers from that state and back, so the picture must be in exactly the COPY_SOURCE layout:
+            // `read` leaves subresources whose layout merely allows a copy (COMMON, GENERIC_READ, the direct queue's)
+            // where they are, and a legacy barrier from a state the texture is not in is undefined (on AMD it can
+            // leave compression metadata wrong). Taken there for the tag and back with `unread`.
+            let exact: Vec<[crate::barriers::Texture; 2]> = if whole && crate::xefg::presents() {
+                shown
+                    .layouts()
+                    .into_iter()
+                    .filter(|&(_, layout)| {
+                        layout != crate::barriers::LAYOUT_COPY_SOURCE
+                            && crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE)
+                    })
+                    .map(|(sub, layout)| crate::barriers::around(texture, sub, layout, crate::barriers::ACCESS_COPY_SOURCE))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !exact.is_empty() {
+                crate::barriers::record_textures(list, &exact.iter().map(|b| b[0]).collect::<Vec<_>>());
+            }
             // XeSS frame generation: the frame's inputs, with the picture before the interface planes as the HUD-less
             // one. Copied whole, that is the game's picture; else it is the back buffer once the first plane is
             // drawn on it scaled, below, as Intel's swap chain takes no HUD-less picture of another size than its
             // back buffer (larp-amd issue 339; after Not4Eric's pull request 288).
             if whole {
-                crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]);
+                if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+                    copy.hold(Box::new(inputs));
+                }
             }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
@@ -13642,7 +13684,9 @@ impl Host {
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
                     // Taken now (valid only now), before the interface planes go over it; left as a render target.
-                    crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]);
+                    if let Some(inputs) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]) {
+                        copy.hold(Box::new(inputs));
+                    }
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
@@ -13669,6 +13713,9 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
+            if !exact.is_empty() {
+                crate::barriers::record_textures(list, &exact.iter().map(|b| b[1]).collect::<Vec<_>>());
+            }
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
             crate::cardzones::layer_close(list);

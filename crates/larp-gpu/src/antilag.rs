@@ -120,10 +120,35 @@ static ASKED: AtomicBool = AtomicBool::new(false);
 /// Frames the driver paced with Anti-Lag 2 on (ticks given [`MODE_ON`]), for the F9 panel.
 static PACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// How Anti-Lag 2 stands, for the F9 panel: `None` while it is not asked for; else whether
-/// the driver runs it now (off while frame generation paces the queue) and the frames it paced.
-pub fn status() -> Option<(bool, u64)> {
-    WANTED.load(Relaxed).then(|| (GIVEN.load(Relaxed) == MODE_ON, PACED.load(Relaxed)))
+/// How Anti-Lag 2 stands while it is asked for, for the F9 panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// The driver runs it.
+    On,
+    /// Off while frame generation paces the queue.
+    Paused,
+    /// The driver gave no Anti-Lag 2 interface (the log says why).
+    Unavailable,
+    /// Not running yet, with no frame generation (no game tick since it was asked for).
+    Waiting,
+}
+
+/// How Anti-Lag 2 stands, for the F9 panel: `None` while it is not asked for; else its
+/// [`State`] and the frames it paced. Paused only when frame generation took it off: a
+/// driver without the interface or no tick yet is not frame generation's doing (issue 615).
+pub fn status() -> Option<(State, u64)> {
+    if !WANTED.load(Relaxed) {
+        return None;
+    }
+    // Frame generation from the first frame on never lets the driver hear MODE_ON: it is
+    // paused all the same (seen with XeSS 2x on 8 December), so ask frame generation first.
+    let state = match (API.get(), GIVEN.load(Relaxed)) {
+        (Some(Err(_)), _) => State::Unavailable,
+        (_, MODE_ON) => State::On,
+        _ if fg_enabled() => State::Paused,
+        _ => State::Waiting,
+    };
+    Some((state, PACED.load(Relaxed)))
 }
 const NONE: u32 = u32::MAX;
 /// Serializes the driver's calls (the SDK's are not to overlap).
