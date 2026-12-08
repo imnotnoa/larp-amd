@@ -10004,10 +10004,18 @@ impl Host {
                             wait_long(self.event, "a host submission");
                             tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
                         }
+                        // In 1 s slices like every other card wait ([`wait_card`]): a removed
+                        // device (a GPU fault, a TDR) ends the run with its report instead of
+                        // leaving the title hung here with no line. `LARP_SUBMIT_WAIT_INFINITE=1`
+                        // waits without a timeout as before.
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                            if submit_wait_infinite() {
+                                WaitForSingleObject(self.event, INFINITE);
+                            } else {
+                                wait_card(self.event, "a synchronous host submission");
+                            }
                         }
                         stood(started);
                         working(true);
@@ -12539,6 +12547,14 @@ fn wait_long(event: HANDLE, what: &str) {
             fail(format_args!("host GPU device removed while {what} waited for the card"));
         }
     }
+}
+
+/// `LARP_SUBMIT_WAIT_INFINITE=1`: a synchronous submission waits for the card
+/// with no timeout, as before (no device-removal check while it waits).
+#[cfg(not(feature = "diagnostics"))]
+fn submit_wait_infinite() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SUBMIT_WAIT_INFINITE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Waits for `event`, which the card sets at a fence value. With the

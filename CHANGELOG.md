@@ -3,6 +3,13 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+- A GPU fault or TDR during a synchronous host submission no longer leaves the game hung with no log line in
+  release builds: that wait now runs in 1 s slices like every other GPU wait and ends the run with the
+  device-removed report. `LARP_SUBMIT_WAIT_INFINITE=1` restores the old wait.
+
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 
 Test build for AMD Radeon RX 6000 (RDNA 2), on top of 2026.12.05-amd-4.2. Shader recompile: yes.
