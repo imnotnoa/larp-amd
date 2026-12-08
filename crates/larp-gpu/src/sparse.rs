@@ -298,7 +298,7 @@ impl Sparse {
         };
         let mut made: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a buffer.
-        let r = unsafe { host.device.CreateReservedResource(&desc, state, None, &mut made) };
+        let r = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Reserved); unsafe { host.device.CreateReservedResource(&desc, state, None, &mut made) } };
         let Some(resource) = r.as_ref().ok().and(made) else {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
@@ -551,7 +551,7 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
         let n = group.len() as u32;
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
-        unsafe {
+        { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::TileMapping); unsafe {
             queue.UpdateTileMappings(
                 &group[0].resource,
                 n,
@@ -564,7 +564,7 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
                 Some(counts.as_ptr()),
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
-        }
+        } }
     }
 }
 

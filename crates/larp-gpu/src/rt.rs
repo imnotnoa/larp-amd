@@ -557,13 +557,25 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
 /// caller is.
 #[track_caller]
 fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
+    buffer_in(crate::heaps::Kind::Card, size, state, what)
+}
+
+/// As [`buffer`], for one that lives a submission or two (scratch, decoded inputs, instance
+/// arrays): cut from heaps apart from the long-lived structures' (`crate::heaps::Kind::Brief`).
+#[track_caller]
+fn brief_buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
+    buffer_in(crate::heaps::Kind::Brief, size, state, what)
+}
+
+#[track_caller]
+fn buffer_in(kind: crate::heaps::Kind, size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
     let host = host()?;
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
     // instance arrays are written before the build reads them.
     if let Some(made) = crate::heaps::buffer(
         &host.device,
-        crate::heaps::Kind::Card,
+        kind,
         crate::hostmem::Pool::RayTracing,
         size.max(256).next_multiple_of(256),
         state,
@@ -587,10 +599,10 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a buffer.
-    let r = unsafe {
+    let r = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Buffer); unsafe {
         host.device
             .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
-    };
+    } };
     match r {
         Ok(()) => made.inspect(|b| {
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
@@ -2962,7 +2974,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0
-        && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
+        && let Some(out) = brief_buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
     {
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
@@ -3030,7 +3042,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
+        let Some(out) = brief_buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
         else {
             continue;
         };
@@ -3336,7 +3348,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let scratch = if scratch_len == 0 {
         None
     } else {
-        let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
+        let Some(scratch) = brief_buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, _) in &descs {

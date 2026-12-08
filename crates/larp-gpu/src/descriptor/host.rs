@@ -299,7 +299,7 @@ pub(crate) fn probe_view_limit() {
         let Some(host) = host() else { return };
         let fits = |count: u32| {
             // SAFETY: plain heap creation; the heap is released at once.
-            let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+            let made: windows::core::Result<ID3D12DescriptorHeap> = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::DescriptorHeap); unsafe {
                 host.device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -307,7 +307,7 @@ pub(crate) fn probe_view_limit() {
                         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                         NodeMask: 0,
                     })
-            };
+            } };
             made.is_ok()
         };
         // Every host gets [`PORTABLE_VIEWS`]: the replacement shaders (`shaders/replace`) have this
@@ -391,7 +391,7 @@ impl HostHeap {
                 host.log_video_memory(&format!("right before a view heap of {count} is made"));
             }
             // SAFETY: plain heap creation.
-            let heap = unsafe {
+            let heap = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::DescriptorHeap); unsafe {
                 host.device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: kind,
@@ -399,7 +399,7 @@ impl HostHeap {
                         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                         NodeMask: 0,
                     })
-            };
+            } };
             if !sampler {
                 host.log_video_memory("right after that view heap is made");
             }
@@ -601,7 +601,7 @@ impl HostHeap {
         const BLOCK: u32 = 1 << 16;
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
-        unsafe {
+        { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::DescriptorHeap); unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
@@ -629,7 +629,7 @@ impl HostHeap {
                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                 done += n;
             }
-        }
+        } }
         Ok(())
     }
 

@@ -23,11 +23,13 @@
 //! one run, the size of the blobs on disk), for the few thousand a
 //! session draws with.
 //!
-//! A compute pipeline is kept from its making on, as the title holds its
-//! own: it creates each of its few thousand before its world. They are the
+//! A compute pipeline dispatches of earlier runs asked for is kept from its
+//! making on (the title creates each of its few thousand before its world);
+//! the others, half of them on an RX 7700 XT, are released as graphics ones
+//! are, for the driver's memory each holds ([`keep_compute`]). They are the
 //! slowest to make again from a blob, a thread that dispatches with one not
-//! made makes it itself, and a dispatch dropped meanwhile loses what later
-//! passes and frames read ([`Pending::lasting`]).
+//! made makes it itself, and a dispatch waits for it, as one dropped
+//! meanwhile loses what later passes and frames read ([`Pending::lasting`]).
 //!
 //! With `LARP_PIPELINE_HOLD=drawn` ([`hold_drawn`]) the title is held only
 //! for the pipelines draws and dispatches of earlier runs asked for (the
@@ -163,7 +165,11 @@ impl Pending {
         // One a draw of an earlier run asked for is made and kept, as if
         // asked for already ([`drawn_before`]).
         let drawn = !self.computes() && drawn_before(&self.key);
-        let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // A compute pipeline dispatches of earlier runs asked for is kept as
+        // one drawn is; the rest are made only for their blobs and released
+        // ([`keep_compute`]), made again when a dispatch asks.
+        let kept_compute = self.computes() && keep_compute(&self.key);
+        let warming = !drawn && !kept_compute && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -183,7 +189,7 @@ impl Pending {
             }
             made = host();
         }
-        let compute = made.is_some() && self.computes();
+        let compute = made.is_some() && kept_compute;
         if drawn && made.is_some() {
             KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -389,6 +395,22 @@ fn drawn_list() -> &'static HashSet<String> {
 
 /// The keys of the compute pipelines dispatches of earlier runs asked for
 /// (empty with `LARP_KEEP_DRAWN` off), read once.
+/// Whether a compute pipeline is kept from its making on: one dispatches of
+/// earlier runs asked for, every one while no dispatch is listed, and every
+/// one with `LARP_KEEP_COMPUTE=all`. On an RX 7700 XT the 2,682 compute
+/// pipelines a drive made held 471 MB of the card's memory in the driver
+/// (`crate::vramtrace`); 1,341 of them were ever dispatched. One released is
+/// made again from its blob when a dispatch asks, and the dispatch waits for
+/// it ([`Pending::lasting`]); it is listed for the next start then.
+fn keep_compute(key: &str) -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var("LARP_KEEP_COMPUTE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("all"))) {
+        return true;
+    }
+    let dispatched = dispatched_list();
+    dispatched.is_empty() || dispatched.contains(key)
+}
+
 fn dispatched_list() -> &'static HashSet<String> {
     static DISPATCHED: OnceLock<HashSet<String>> = OnceLock::new();
     DISPATCHED.get_or_init(|| if keep_drawn() { super::created::dispatched() } else { HashSet::new() })

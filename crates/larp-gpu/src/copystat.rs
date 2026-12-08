@@ -676,11 +676,19 @@ fn log_memory() {
     let made: Vec<u64> = crate::host::MADE.iter().map(|m| m.load(Relaxed)).collect();
     let windows = crate::shadow::windows();
     if tracing::enabled!(tracing::Level::DEBUG) {
-        let [(card, card_cap), (upload, upload_cap), (readback, readback_cap), (shared, shared_cap)] =
-            crate::heaps::occupancy();
+        let [
+            (card, card_cap),
+            (upload, upload_cap),
+            (readback, readback_cap),
+            (shared, shared_cap),
+            (zeroed, zeroed_cap),
+            (brief, brief_cap),
+        ] = crate::heaps::occupancy();
         tracing::debug!(
-            "placed heap live/capacity MiB: card {:.0}/{:.0}, upload {:.0}/{:.0}, readback {:.0}/{:.0}, shared {:.0}/{:.0}",
+            "placed heap live/capacity MiB: card {:.0}/{:.0}, upload {:.0}/{:.0}, readback {:.0}/{:.0}, shared {:.0}/{:.0}, \
+             zeroed {:.0}/{:.0}, card brief {:.0}/{:.0}",
             mb(card), mb(card_cap), mb(upload), mb(upload_cap), mb(readback), mb(readback_cap), mb(shared), mb(shared_cap),
+            mb(zeroed), mb(zeroed_cap), mb(brief), mb(brief_cap),
         );
     }
     let textures_now = crate::resource::census();

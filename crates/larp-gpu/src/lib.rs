@@ -31,6 +31,7 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+mod vramtrace;
 mod poolheap;
 mod copyheaps;
 pub mod heapfeed;

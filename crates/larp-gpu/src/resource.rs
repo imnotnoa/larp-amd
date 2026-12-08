@@ -487,7 +487,7 @@ fn twin_texture(
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: the description has the host layout, as in `host_texture`;
     // the out pointer is ours.
-    let made = unsafe {
+    let made = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Texture); unsafe {
         host.device.CreateCommittedResource(
             &heap,
             D3D12_HEAP_FLAG_NONE,
@@ -496,7 +496,7 @@ fn twin_texture(
             None,
             &mut texture,
         )
-    };
+    } };
     if let Err(e) = made {
         tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
     }
@@ -549,7 +549,7 @@ fn twin_texture(
         };
         let mut texture: Option<ID3D12Resource> = None;
         // SAFETY: as for the first twin.
-        let made = unsafe {
+        let made = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Texture); unsafe {
             host.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -558,7 +558,7 @@ fn twin_texture(
                 None,
                 &mut texture,
             )
-        };
+        } };
         if let Err(e) = made {
             tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
         }
@@ -2431,7 +2431,7 @@ fn host_texture(
             let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
-            let made = unsafe {
+            let made = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Texture); unsafe {
                 device.CreatePlacedResource2(
                     pool_heap,
                     *offset,
@@ -2441,7 +2441,7 @@ fn host_texture(
                     (!formats.is_empty()).then_some(formats.as_slice()),
                     &mut texture,
                 )
-            };
+            } };
             match (made, texture.take()) {
                 (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap, *generation) => {
                     pooled.set(true);
@@ -2466,7 +2466,7 @@ fn host_texture(
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
         // many as given; the out pointer is ours.
-        let made = unsafe {
+        let made = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Texture); unsafe {
             device.CreateCommittedResource3(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -2477,7 +2477,7 @@ fn host_texture(
                 (!formats.is_empty()).then_some(formats.as_slice()),
                 &mut texture,
             )
-        };
+        } };
         made.map(|()| texture)
     };
     let mut made = make(&casts);

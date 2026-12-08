@@ -211,8 +211,8 @@ impl OnList {
 
 #[derive(Default)]
 struct Queries {
-    /// Host query heaps and their mapped read-back buffers, kept over
-    /// resets.
+    /// Host query heaps and their mapped read-back buffers, given back to
+    /// [`SPARE`] at the list's reset.
     chunks: Vec<Chunk>,
     /// Slots taken since the reset, from the first chunk's first on.
     used: u32,
@@ -302,7 +302,7 @@ impl Queries {
         }
         let slot = self.used;
         if (slot / CHUNK) as usize >= self.chunks.len() {
-            match chunk() {
+            match take_chunk() {
                 Some(c) => self.chunks.push(c),
                 None => {
                     for q in &mut self.open {
@@ -357,6 +357,50 @@ fn finish(list: &crate::host::HostList, q: &Open) {
     }
 }
 
+/// Chunks lists gave back at their resets, oldest first, with the frame each
+/// was given back in. Each host list kept its own over resets before: 672
+/// on an RX 7700 XT five minutes into a drive, 167 MB of the card's memory
+/// in the driver (`crate::vramtrace`), for the few lists recording queries
+/// at a time.
+static SPARE: std::sync::Mutex<std::collections::VecDeque<(Chunk, u64)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+/// Frames a chunk given back waits before it is taken again or released:
+/// a list is reset only once its submissions finished and their answers
+/// landed, so this is a margin.
+const SPARE_FRAMES: u64 = 3;
+/// Spare chunks kept past [`SPARE_FRAMES`]; older ones beyond are released.
+const SPARE_MOST: usize = 32;
+
+/// A chunk for a list: a spare one given back long enough ago, else a new one.
+fn take_chunk() -> Option<Chunk> {
+    let now = crate::frame::current();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.front().is_some_and(|&(_, at)| at + SPARE_FRAMES <= now) {
+            return spare.pop_front().map(|(c, _)| c);
+        }
+    }
+    chunk()
+}
+
+/// A list's chunks, at its reset.
+fn give_back(chunks: Vec<Chunk>) {
+    if chunks.is_empty() {
+        return;
+    }
+    let now = crate::frame::current();
+    let mut gone = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.extend(chunks.into_iter().map(|c| (c, now)));
+        while spare.len() > SPARE_MOST && spare.front().is_some_and(|&(_, at)| at + SPARE_FRAMES <= now) {
+            gone.extend(spare.pop_front());
+        }
+    }
+    // Released after the lock is let go.
+    drop(gone);
+}
+
 /// A chunk of host slots: an occlusion heap and a mapped read-back buffer.
 fn chunk() -> Option<Chunk> {
     use windows::Win32::Graphics::Direct3D12::*;
@@ -378,7 +422,7 @@ fn chunk() -> Option<Chunk> {
     };
     // SAFETY: plain object creation; a read-back buffer stays mapped (it
     // is read only after the lists that resolve into it have run).
-    let made = unsafe {
+    let made = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::QueryHeap); unsafe {
         device
             .CreateQueryHeap(
                 &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION, Count: CHUNK, NodeMask: 0 },
@@ -395,7 +439,7 @@ fn chunk() -> Option<Chunk> {
                 )
             })
             .and_then(|()| back.as_ref().ok_or_else(windows::core::Error::empty)?.Map(0, None, Some(&mut data)))
-    };
+    } };
     if let Err(e) = made {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(error = %e, "occlusion queries: no host query heap, the title's queries answer a million samples"));
@@ -578,6 +622,7 @@ pub(crate) fn close(list: &crate::host::HostList) {
 /// `list` is reset: its slots are free, the answers it held let go.
 pub(crate) fn reset(list: &crate::host::HostList) {
     let mut q = list.queries().state();
+    give_back(std::mem::take(&mut q.chunks));
     q.used = 0;
     q.segment = None;
     q.open.clear();

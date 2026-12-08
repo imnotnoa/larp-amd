@@ -315,7 +315,7 @@ pub(crate) fn wrap(
     };
     let mut handle: ffx::Context = std::ptr::null_mut();
     // SAFETY: descriptions that live until the call returns; a live swap chain and queue.
-    let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+    let result = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Ffx); unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) } };
     if result != OK || handle.is_null() || raw.is_null() {
         // What `raw` holds now is not ours: the runtime released the layer's swap chain.
         tracing::warn!(result, "FSR frame generation: AMD's swap chain could not be made; the layer makes its own again");
@@ -551,7 +551,8 @@ impl Drop for Context {
         // context off first to flush its replacement swap chain's work,
         // which there is none of here.
         // SAFETY: a context the runtime made.
-        let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
+        // Traced as its making is, so the tracer's sum for the contexts is what they hold now.
+        let result = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Ffx); unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) } };
         if result != OK {
             tracing::warn!(result, "FSR frame generation: the context could not be destroyed");
         }
@@ -614,7 +615,7 @@ impl Context {
             let mut handle: ffx::Context = std::ptr::null_mut();
             // SAFETY: a chain of descriptions that live until the call returns;
             // no allocation callbacks.
-            let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+            let result = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Ffx); unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) } };
             Ok((result, handle))
         };
         let pinned = pinned_version();
