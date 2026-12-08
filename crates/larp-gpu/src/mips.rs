@@ -1743,20 +1743,34 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
 }
 
-/// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
+/// `LARP_KEPT_MIPS_MB=<n>`: the most the store keeps, in MiB; not set (or
+/// not a number), [`KEPT_CAP_MB`]; `off`, the ceiling [`kept_limit`] takes
+/// from the card's memory target, within what the card's budget leaves
+/// ([`Store::trim`]).
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         let cap = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
-        if let Some(bytes) = cap {
-            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
+        match cap {
+            Some(bytes) => tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)"),
+            None => tracing::info!("kept mip levels: a ceiling from the card's memory target (LARP_KEPT_MIPS_MB=off)"),
         }
         cap
     })
 }
 
+/// The default cap. Uncapped, the store fills the card up to the layer's
+/// memory target (0.5-1.1 GB kept on a 12 GB card); at 256 MiB an RX 7700 XT
+/// ran 0.75 GB lower in a 50-minute session with fewer long frames (over
+/// 100 ms: 0.9 a minute against 3.6), the median frame 0.9 ms longer.
+const KEPT_CAP_MB: u64 = 256;
+
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
-    let mb: u64 = value?.trim().parse().ok()?;
+    let value = value.map(str::trim).unwrap_or("");
+    if value.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    let mb: u64 = value.parse().unwrap_or(KEPT_CAP_MB);
     Some(mb.min(1 << 20) << 20)
 }
 
@@ -1774,11 +1788,14 @@ mod kept_cap_tests {
     }
 
     #[test]
-    fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {
-        assert_eq!(parse_kept_cap(None), None);
-        assert_eq!(parse_kept_cap(Some("")), None);
-        assert_eq!(parse_kept_cap(Some("lots")), None);
-        assert_eq!(parse_kept_cap(Some("-1")), None);
+    fn the_cap_is_megabytes_unset_or_unreadable_is_the_default_and_off_is_none() {
+        let default = Some(super::KEPT_CAP_MB << 20);
+        assert_eq!(parse_kept_cap(None), default);
+        assert_eq!(parse_kept_cap(Some("")), default);
+        assert_eq!(parse_kept_cap(Some("lots")), default);
+        assert_eq!(parse_kept_cap(Some("-1")), default);
+        assert_eq!(parse_kept_cap(Some("off")), None);
+        assert_eq!(parse_kept_cap(Some(" OFF ")), None);
         assert_eq!(parse_kept_cap(Some(" 512 ")), Some(512 << 20));
         assert_eq!(parse_kept_cap(Some("0")), Some(0));
         // Never overflows.
