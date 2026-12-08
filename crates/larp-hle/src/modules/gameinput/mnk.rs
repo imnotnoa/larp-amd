@@ -474,6 +474,41 @@ fn bound_controls(b: &Bindings) -> Vec<(PadControl, Vec<u8>)> {
     buttons.chain(axes).collect()
 }
 
+/// [`prompt_keys`] as they act in a land or water vehicle's driver seat ([`stand_in_pad`] and
+/// [`mouse_pad`] with `VehicleSeat::Driver`): the move up and down keys are also the right and left
+/// triggers, left Shift and left Ctrl the left stick's up and down (not with `LARP_BINDINGS_ONLY=1`),
+/// and the right and left mouse buttons the left and right bumpers instead of the triggers. For the
+/// live icon swap while driving (`crate::iconswap`). `None` while mouse and keyboard is off.
+/// After Jaxe's `mnk::prompt_keys_driving`.
+pub fn prompt_keys_driving() -> Option<Vec<(PadControl, Vec<u8>)>> {
+    enabled().then(|| driving_controls(&BINDINGS, *BINDINGS_ONLY))
+}
+
+/// [`prompt_keys_driving`] for one set of bindings.
+fn driving_controls(b: &Bindings, bindings_only: bool) -> Vec<(PadControl, Vec<u8>)> {
+    const VK_LBUTTON: u8 = 0x01;
+    const VK_RBUTTON: u8 = 0x02;
+    let is_mouse = |vk: u8| matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06);
+    // In `AXES`' order: 0 LT, 1 RT, 4 MoveDown, 5 MoveUp.
+    let keyboard = |i: usize| b.axes[i].iter().copied().filter(|&vk| !is_mouse(vk));
+    bound_controls(b)
+        .into_iter()
+        .map(|(control, keys)| {
+            let keys = match control {
+                PadControl::LeftTrigger => b.axes[4].iter().copied().chain(keyboard(0)).collect(),
+                PadControl::RightTrigger => b.axes[5].iter().copied().chain(keyboard(1)).collect(),
+                PadControl::LeftShoulder => keys.into_iter().chain([VK_RBUTTON]).collect(),
+                PadControl::RightShoulder => keys.into_iter().chain([VK_LBUTTON]).collect(),
+                PadControl::LeftStickUp if !bindings_only => vec![0xA0],
+                PadControl::LeftStickDown if !bindings_only => vec![0xA2],
+                PadControl::LeftStickUp | PadControl::LeftStickDown => Vec::new(),
+                _ => keys,
+            };
+            (control, keys)
+        })
+        .collect()
+}
+
 /// For the keyboard prompts: the letter the player's layout prints where the US
 /// layout has each of A to Z (Z for W on AZERTY). From Darner.
 pub fn printed_letters() -> [u8; 26] {
@@ -924,5 +959,27 @@ mod tests {
         assert_eq!((on_foot.left_y, on_foot.right_trigger), (1.0, 0.0));
         let driving = stand_in_pad(&w, VehicleSeat::Driver);
         assert_eq!((driving.left_y, driving.right_trigger), (0.0, 1.0));
+    }
+
+    #[test]
+    fn driving_prompts_follow_the_driver_seat() {
+        let b = parse(DEFAULT_BINDINGS).unwrap();
+        let keys = |list: &[(PadControl, Vec<u8>)], c: PadControl| {
+            list.iter().find(|(k, _)| *k == c).map(|(_, v)| v.clone()).unwrap()
+        };
+        let foot = bound_controls(&b);
+        let drive = driving_controls(&b, false);
+        // Triggers: mouse on foot; S and W (the mouse is no trigger) driving.
+        assert_eq!(keys(&foot, PadControl::RightTrigger), vec![1]);
+        assert_eq!(keys(&drive, PadControl::RightTrigger), vec![b'W']);
+        assert_eq!(keys(&drive, PadControl::LeftTrigger), vec![b'S']);
+        // The mouse buttons are the bumpers, after the keys.
+        assert_eq!(keys(&drive, PadControl::LeftShoulder), vec![0x09, 2]);
+        assert_eq!(keys(&drive, PadControl::RightShoulder), vec![b'Q', 1]);
+        // Left Shift and Ctrl pitch; with the file's keys alone nothing does.
+        assert_eq!(keys(&drive, PadControl::LeftStickUp), vec![0xA0]);
+        assert!(keys(&driving_controls(&b, true), PadControl::LeftStickUp).is_empty());
+        // The rest as on foot.
+        assert_eq!(keys(&drive, PadControl::A), keys(&foot, PadControl::A));
     }
 }

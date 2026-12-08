@@ -121,57 +121,17 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
-    // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
-    // and PC Keyboard key-cap prompts:
-    //   LARP_PROMPTS=auto (default): PlayStation prompts if a DualSense/DS4 pad is connected
-    //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
-    //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
-    //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     // The settings file first: mouse and keyboard is a setting of the title's (`darner_mouse`,
-    // the launcher's Controls tab and F10), and `auto` asks whether it is on.
+    // the launcher's Controls tab and F10), and the button prompts below ask whether it is on.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
-    {
-        let prompts_env = std::env::var("LARP_PROMPTS").ok();
-        let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
-        if let Some(keys) = larp_hle::modules::gameinput::mnk::prompt_keys() {
-            larp_game::prompts::use_bound_keys(keys);
-        }
-        larp_game::prompts::use_printed_letters(
-            larp_hle::modules::gameinput::mnk::printed_letters(),
-        );
-        let style = match env_lc.as_deref() {
-            Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
-            _ if larp_hle::modules::gameinput::playstation_pad_present() => {
-                Some(larp_game::prompts::Style::PlayStation)
-            }
-            _ if larp_hle::modules::gameinput::mnk::enabled() => {
-                Some(larp_game::prompts::Style::KeyCaps)
-            }
-            _ => None,
-        };
-        if let Some(style) = style {
-            let label = match style {
-                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
-                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
-            };
-            if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
-                    Ok(()) => println!("prompts        {label}: hook placed"),
-                    Err(refused) => println!("prompts        {label}: {refused}"),
-                }
-            }
-        }
-        larp_hle::modules::gameinput::install_dualsense_triggers();
-    }
+    larp_hle::modules::gameinput::install_dualsense_triggers();
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
     larp_hle::modules::xmem::reserve_low4g_cushion();
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
-    // (The settings file was loaded above, before the button prompts, and so before the hooks that read it.)
+    // (The settings file was loaded above, before the hooks that read it and the button prompts.)
     if let Some(res) = larp_hle::settings::requested_resolution() {
         crate::hooks::ui_pool_for_resolution(
             &hash,
@@ -179,6 +139,62 @@ pub fn run(
             matches!(console, Console::SeriesS),
             res,
         );
+    }
+    // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
+    // and PC Keyboard key-cap prompts, after the settings file (its `darner_mouse`):
+    //   LARP_PROMPTS=auto (default): key caps when mouse and keyboard was asked for
+    //     (LARP_MNK=1 / darner_mouse = on, or LARP_CONTROLS=mnk), else PlayStation prompts
+    //     if a DualSense/DS4 pad is connected, else Xbox
+    //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
+    //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
+    //   LARP_PROMPTS=xbox: keep stock Xbox prompts
+    {
+        use larp_hle::modules::gameinput::{self, prompt_keys};
+        let prompts_env = std::env::var("LARP_PROMPTS").ok();
+        let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        let style = match env_lc.as_deref() {
+            Some("xbox") => None,
+            Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
+            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
+            _ if prompt_keys::wanted() => Some(larp_game::prompts::Style::KeyCaps),
+            _ if gameinput::playstation_pad_present() => Some(larp_game::prompts::Style::PlayStation),
+            _ => None,
+        };
+        // Key caps name the keys the active mouse and keyboard binds (first choice of each
+        // control), as the player's layout prints them, not the stand-in pad's fixed keys.
+        // Ported from Jaxe.
+        let mut driving_keys = false;
+        if style == Some(larp_game::prompts::Style::KeyCaps) {
+            if let Some(keys) = prompt_keys::on_foot() {
+                larp_game::prompts::use_bound_keys(keys);
+            }
+            // The driver seat's keys, where several act otherwise: icons are swapped to them
+            // live while driving (`larp_hle::iconswap`).
+            if let Some(keys) = prompt_keys::driving() {
+                driving_keys = larp_game::prompts::use_driving_keys(keys);
+            }
+            if let Some(printed) = prompt_keys::printed_letters() {
+                larp_game::prompts::use_printed_letters(printed);
+            }
+        }
+        if let Some(style) = style {
+            let label = match style {
+                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
+                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
+            };
+            if let Some(b) = build {
+                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
+                    Ok(()) => {
+                        println!("prompts        {label}: hook placed");
+                        if driving_keys {
+                            // SAFETY: the mapped, bound image; no title thread runs yet.
+                            unsafe { larp_hle::iconswap::install(image.base()) };
+                        }
+                    }
+                    Err(refused) => println!("prompts        {label}: {refused}"),
+                }
+            }
+        }
     }
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));

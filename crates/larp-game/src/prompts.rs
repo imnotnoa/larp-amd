@@ -13,9 +13,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
+pub use larp_core::pad::PadControl;
 use larp_core::pad::{
-    PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
-    fallback_key,
+    VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP, fallback_key,
 };
 use larp_formats::gfx::{
     self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite,
@@ -229,8 +229,47 @@ pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
+/// The keys as they act in a vehicle's driver seat, for [`icon_labels`] (the live icon swap while driving).
+/// Ported from Jaxe.
+static DRIVING_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+
+/// Gives the driver seat's keys (see [`use_bound_keys`]), for [`icon_labels`].
+pub fn use_driving_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
+    DRIVING_KEYS.set(keys).is_ok()
+}
+
+std::thread_local! {
+    /// Whether the key caps being drawn on this thread are the driver seat's ([`drawing_driving`]).
+    static DRAWING_DRIVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `draw` with the driver seat's keys (true) or the on-foot ones as the labels.
+pub(crate) fn drawing_driving<R>(driving: bool, draw: impl FnOnce() -> R) -> R {
+    let before = DRAWING_DRIVING.with(|d| d.replace(driving));
+    let out = draw();
+    DRAWING_DRIVING.with(|d| d.set(before));
+    out
+}
+
+/// Each icon number of the icon movie with its label: the on-foot keys' (as drawn), or the driver seat's
+/// ([`use_driving_keys`]). Icons without a label are left out. For the live swap of icons by number while driving
+/// (`larp-hle`'s icon swap): an icon whose driver-seat label differs is shown as another icon drawn with that label.
+pub fn icon_labels(driving: bool) -> Vec<(u32, Vec<&'static str>)> {
+    drawing_driving(driving, || {
+        ICONS
+            .iter()
+            .filter_map(|&(number, controls)| Some((number, input_labels(controls)?)))
+            .collect()
+    })
+}
+
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    let keys = if DRAWING_DRIVING.with(std::cell::Cell::get) {
+        DRIVING_KEYS.get().or(BOUND_KEYS.get())
+    } else {
+        BOUND_KEYS.get()
+    };
+    labels_for(keys.map(Vec::as_slice), controls)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows

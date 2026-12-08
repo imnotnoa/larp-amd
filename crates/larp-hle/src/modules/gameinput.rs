@@ -41,6 +41,42 @@ pub fn install_dualsense_triggers() {
     playstation::install_hook();
 }
 
+/// Keyboard key-cap prompts, the active keys' (after Jaxe's prompt translation).
+///
+/// Which layer turns the keys into the pad decides what the prompts name:
+/// - Darner's mouse and keyboard ([`mnk`], `LARP_MNK=1` or `darner_mouse = on`): `bindings.ini`,
+///   letters read by their place on the keyboard (so they are named as the layout prints them),
+///   and keys of their own in a vehicle's driver seat;
+/// - otherwise the mouse and keyboard of [`mouse`] (`LARP_CONTROLS=auto|mnk`): `controls.ini`,
+///   letters read as typed, the same keys in every seat;
+/// - `LARP_CONTROLS=pad`: the stand-in table (`None`: the prompts' own copy of it).
+pub mod prompt_keys {
+    use super::{mnk, mouse};
+    use larp_core::pad::PadControl;
+
+    /// Whether `LARP_PROMPTS=auto` shows key caps: mouse and keyboard was asked for
+    /// (`LARP_MNK=1` / `darner_mouse = on`, or `LARP_CONTROLS=mnk`). Read after the settings file.
+    pub fn wanted() -> bool {
+        mnk::enabled() || mouse::controls_mode() == mouse::ControlsMode::Mnk
+    }
+
+    /// Each gamepad control's keys, first choice first, on foot.
+    pub fn on_foot() -> Option<Vec<(PadControl, Vec<u8>)>> {
+        mnk::prompt_keys().or_else(|| mouse::mnk_enabled().then(mouse::prompt_keys))
+    }
+
+    /// The driver seat's keys, where they differ from [`on_foot`]: Darner's layer only.
+    pub fn driving() -> Option<Vec<(PadControl, Vec<u8>)>> {
+        mnk::prompt_keys_driving()
+    }
+
+    /// The letters as the player's layout prints them, where letters are read by their place
+    /// (Darner's layer only; the others read the letter typed, which is the one printed).
+    pub fn printed_letters() -> Option<[u8; 26]> {
+        mnk::enabled().then(mnk::printed_letters)
+    }
+}
+
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
 pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;

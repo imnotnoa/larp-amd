@@ -325,6 +325,46 @@ fn load_config() -> &'static Bindings {
     })
 }
 
+/// The keys and mouse buttons [`mnk_pad`] presses each gamepad control with (`controls.ini`), first
+/// choice first, for the keyboard prompts (`larp_game::prompts::use_bound_keys`): a button names a
+/// key of the keyboard before a mouse button; the triggers name the mouse first (RMB aims, LMB
+/// shoots). The right stick is the mouse, so its ways name no key and keep the stick's picture.
+/// Every seat acts alike here, so there are no driver-seat keys. After Jaxe's `mnk::prompt_keys`.
+pub fn prompt_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use larp_core::pad::PadControl as C;
+    let cfg = load_config();
+    let bound = |bit: u32| -> Vec<u8> {
+        cfg.buttons.iter().filter(|&&(_, on)| on == bit).map(|&(vk, _)| vk).collect()
+    };
+    let with_mouse = |bit: u32, mouse_vk: u8| {
+        let mut keys = bound(bit);
+        keys.push(mouse_vk);
+        keys
+    };
+    vec![
+        (C::A, bound(A)),
+        (C::B, bound(B)),
+        (C::X, bound(X)),
+        (C::Y, bound(Y)),
+        (C::LeftShoulder, with_mouse(LEFT_SHOULDER, 0x05)), // XButton1
+        (C::RightShoulder, with_mouse(RIGHT_SHOULDER, 0x06)), // XButton2
+        (C::LeftStick, bound(LEFT_STICK)),
+        (C::RightStick, with_mouse(RIGHT_STICK, 0x04)), // MMB
+        (C::Menu, bound(MENU)),
+        (C::View, bound(VIEW)),
+        (C::Up, bound(UP)),
+        (C::Down, bound(DOWN)),
+        (C::Left, bound(LEFT)),
+        (C::Right, bound(RIGHT)),
+        (C::LeftTrigger, vec![0x02, cfg.left_trigger_vk]),
+        (C::RightTrigger, vec![0x01, cfg.right_trigger_vk]),
+        (C::LeftStickUp, vec![cfg.move_up]),
+        (C::LeftStickDown, vec![cfg.move_down]),
+        (C::LeftStickLeft, vec![cfg.move_left]),
+        (C::LeftStickRight, vec![cfg.move_right]),
+    ]
+}
+
 pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
