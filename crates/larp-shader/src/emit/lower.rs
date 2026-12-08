@@ -13310,6 +13310,7 @@ impl<'a> Lower<'a> {
         let iu = self.s.m.undef(self.s.t.i32);
         // A gather at a named level, done as four texel reads (below).
         let mut gathered: Option<[V; 4]> = None;
+        let mut valid_ray = None;
         // The results to take the channels from: one, or one per sampler a branch chooses
         // between, with the number of the chosen one (`chosen_samplers`).
         let mut chosen = None;
@@ -13729,7 +13730,7 @@ impl<'a> Lower<'a> {
                 None => Vec::new(),
             }
         } else {
-            let mut cs = vec![iu; 3];
+            let mut cs = [iu; 3];
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
                 *slot = addr_val(self, k)?;
             }
@@ -13742,9 +13743,13 @@ impl<'a> Lower<'a> {
             } else {
                 self.s.m.i32(0)
             };
-            let mut args = vec![h, mip];
-            args.extend(&cs);
-            args.extend([iu, iu, iu]);
+            let args = [h, mip, cs[0], cs[1], cs[2], iu, iu, iu];
+            if super::by_hash::water_fallback_load(
+                super::by_hash::current_hash(),
+                inst.machine.offset,
+            ) {
+                valid_ray = Some(self.water_ray_valid(src, args)?);
+            }
             vec![self.s.op(
                 c,
                 "textureLoad.f32",
@@ -13781,6 +13786,12 @@ impl<'a> Lower<'a> {
                     x
                 }
             };
+            let x = if let Some(valid) = valid_ray {
+                let black = self.s.m.f32(0);
+                self.s.m.select(c, valid, x, black)
+            } else {
+                x
+            };
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats, rounded to nearest even by
                 // the memory unit (not by MODE, untested); integer formats would keep 16 bits.
@@ -13807,6 +13818,32 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// The water pass writes radiance at table 1, entry 13 only for a valid
+    /// ray. An all-ones ray ID at entry 6 leaves that texel unwritten. Its
+    /// aliased storage can still hold bits from an earlier pass.
+    fn water_ray_valid(&mut self, radiance: &Source, mut args: [V; 8]) -> Result<V, Why> {
+        let Source::Loaded { load, .. } = radiance else {
+            return Err("water radiance descriptor");
+        };
+        if self.table_place(radiance) != Some((1, 13 * 8)) {
+            return Err("water radiance table entry");
+        }
+        let param = self.scalar[load].param;
+        let Val::I32(base) = self.user(param, 0) else {
+            return Err("water reflection table");
+        };
+        let offset = self.s.m.i32(6 * 32);
+        let address = self.s.m.bin(self.cur, Bin::Add, base, offset);
+        let index = self.heap_slot(RootType::Table, address, false);
+        let handle = self.s.heap_handle(self.cur, index, false, false, (2, 0x405));
+        args[0] = handle;
+        let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![self.s.t.i32; 5]);
+        let result = self.s.op(self.cur, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args);
+        let id = self.s.m.extract(self.cur, result, 0);
+        let no_ray = self.s.m.i32(u32::MAX);
+        Ok(self.s.m.cmp(self.cur, pred::NE, id, no_ray))
     }
 
     /// The direction a cube sample's face coordinates stand for: the
