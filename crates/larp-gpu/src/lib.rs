@@ -32,6 +32,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
+mod copyheaps;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -93,6 +94,7 @@ pub mod queue;
 mod queues;
 pub mod reflex;
 pub mod regions;
+mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;

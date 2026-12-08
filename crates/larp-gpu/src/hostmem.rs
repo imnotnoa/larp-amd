@@ -231,6 +231,7 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
     // Counted first: the host may release the tag at once on a refusal.
     add(pool, place, bytes);
+    crate::residency::set(object, pool, place);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own and releases it when it destroys the object.
     if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
@@ -432,7 +433,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     );
     tracing::debug!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
+         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
@@ -464,6 +465,10 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         match UNTAGGED.load(Ordering::Relaxed) {
             0 => String::new(),
             n => format!("; {n} objects not counted (they took no private data)"),
+        },
+        match crate::residency::counts() {
+            (0, 0) => String::new(),
+            (set, failed) => format!("; residency priority set on {set} objects ({failed} refused)"),
         },
         crate::cardmem::line(&a, kept)
     );

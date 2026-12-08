@@ -206,8 +206,10 @@ pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
 
 thread_local! {
-    /// The pipeline this thread is making (its shaders), for [`CALLS`].
+    /// The pipeline this thread is making (its shaders), for [`CALLS`] and compiler-guard logs.
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// The title pipeline key (`Pending::key`) this thread is making.
+    static PIPELINE_KEY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// Names the pipeline this thread makes next: its shaders.
@@ -215,9 +217,216 @@ pub(crate) fn label(text: String) {
     LABEL.with(|l| *l.borrow_mut() = text);
 }
 
+/// Records the title pipeline key (`Pending::key`) this thread is making next.
+pub(crate) fn pipeline_key(key: &str) {
+    PIPELINE_KEY.with(|k| {
+        let mut slot = k.borrow_mut();
+        slot.clear();
+        slot.push_str(key);
+    });
+}
+
 /// The pipeline this thread is making ([`label`]).
 fn label_now() -> String {
     LABEL.with(|l| l.borrow().clone())
+}
+
+/// The title pipeline key this thread is making ([`pipeline_key`]).
+fn pipeline_key_now() -> String {
+    PIPELINE_KEY.with(|k| k.borrow().clone())
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct SehFault {
+    code: u32,
+    access_kind: u32,
+    address: u64,
+    access_address: u64,
+}
+
+unsafe extern "C" {
+    fn larp_seh_call(
+        f: unsafe extern "C" fn(*mut std::ffi::c_void),
+        ctx: *mut std::ffi::c_void,
+        fault: *mut SehFault,
+    ) -> i32;
+}
+
+/// Whether `Create*PipelineState` calls are wrapped in an MSVC SEH guard
+/// (`LARP_COMPILER_GUARD`: `1`/`on` enables, `0`/`off` disables; default on AMD).
+fn compiler_guard_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_COMPILER_GUARD").ok().as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => {
+                true
+            }
+            Some(v)
+                if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") =>
+            {
+                false
+            }
+            _ => crate::host::host().is_some_and(|h| h.is_amd()),
+        };
+        tracing::info!(
+            on,
+            "pipelines: SEH guard around host Create*PipelineState (LARP_COMPILER_GUARD)"
+        );
+        on
+    })
+}
+
+enum CompileLog {
+    Off,
+    Stderr,
+    File(Mutex<std::fs::File>),
+}
+
+/// `LARP_LOG_PIPELINE_COMPILE`: when `1`/`stderr` (or a file path), writes and
+/// flushes the pipeline key and constituent shader hashes immediately before
+/// invoking `Create*PipelineState`.
+fn compile_log() -> &'static CompileLog {
+    static LOG: OnceLock<CompileLog> = OnceLock::new();
+    LOG.get_or_init(|| {
+        let Some(raw) = std::env::var("LARP_LOG_PIPELINE_COMPILE").ok() else {
+            return CompileLog::Off;
+        };
+        let v = raw.trim();
+        if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") {
+            return CompileLog::Off;
+        }
+        if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("stderr") {
+            tracing::info!("pipelines: pre-compile hash logging to stderr (LARP_LOG_PIPELINE_COMPILE)");
+            return CompileLog::Stderr;
+        }
+        match std::fs::OpenOptions::new().create(true).append(true).open(v) {
+            Ok(f) => {
+                tracing::info!(path = v, "pipelines: pre-compile hash logging to file (LARP_LOG_PIPELINE_COMPILE)");
+                CompileLog::File(Mutex::new(f))
+            }
+            Err(e) => {
+                tracing::warn!(path = v, error = %e, "pipelines: LARP_LOG_PIPELINE_COMPILE open failed, logging to stderr");
+                CompileLog::Stderr
+            }
+        }
+    })
+}
+
+fn flush_compile_line(line: &str) {
+    use std::io::Write;
+    match compile_log() {
+        CompileLog::Off => {}
+        CompileLog::Stderr => {
+            let mut err = std::io::stderr().lock();
+            let _ = writeln!(err, "{line}");
+            let _ = err.flush();
+        }
+        CompileLog::File(file) => {
+            let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
+        }
+    }
+}
+
+fn locate_fault_address(address: usize) -> String {
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    let mut module: HMODULE = std::ptr::null_mut();
+    // SAFETY: queries module containing `address` without changing refcount.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address as *const u16,
+            &mut module,
+        )
+    };
+    if found == 0 {
+        return format!("{address:#x}");
+    }
+    let mut path = [0u16; 260];
+    // SAFETY: `module` is a valid loaded module; buffer length is passed.
+    let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
+    let path = String::from_utf16_lossy(&path[..len as usize]);
+    let name = path.rsplit('\\').next().unwrap_or(&path);
+    format!("{name}+{:#x}", address.saturating_sub(module as usize))
+}
+
+fn invoke_create<F>(
+    name: &str,
+    kind: &str,
+    mode: &str,
+    create: F,
+) -> windows::core::Result<ID3D12PipelineState>
+where
+    F: FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+{
+    let tid = crate::host::thread_id();
+    let key = pipeline_key_now();
+    let shaders = label_now();
+    if !matches!(compile_log(), CompileLog::Off) {
+        flush_compile_line(&format!(
+            "pipeline-compile tid={tid} mode={mode} kind={kind} pipeline={key} blob={name} shaders={shaders}"
+        ));
+    }
+    if !compiler_guard_enabled() {
+        return create();
+    }
+    struct Ctx<F> {
+        func: Option<F>,
+        result: Option<windows::core::Result<ID3D12PipelineState>>,
+    }
+    unsafe extern "C" fn trampoline<F>(raw: *mut std::ffi::c_void)
+    where
+        F: FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+    {
+        // SAFETY: `raw` points to a live `Ctx<F>` on `invoke_create`'s stack.
+        let ctx = unsafe { &mut *raw.cast::<Ctx<F>>() };
+        if let Some(func) = ctx.func.take() {
+            ctx.result = Some(func());
+        }
+    }
+    let mut ctx = Ctx { func: Some(create), result: None };
+    let mut fault = SehFault::default();
+    // SAFETY: `trampoline::<F>` runs synchronously inside `larp_seh_call`'s `__try`
+    // block with a valid pointer to `ctx`; `ctx` outlives the call.
+    let ok = unsafe { larp_seh_call(trampoline::<F>, (&raw mut ctx).cast(), &raw mut fault) };
+    if ok != 0 {
+        return ctx.result.unwrap_or_else(|| Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL)));
+    }
+    let at = locate_fault_address(fault.address as usize);
+    let access = if fault.code == 0xC000_0005 {
+        let op = match fault.access_kind {
+            0 => "read",
+            1 => "write",
+            _ => "execute",
+        };
+        format!("{op} {:#x}", fault.access_address)
+    } else {
+        String::new()
+    };
+    let access_suffix = if access.is_empty() { String::new() } else { format!(" ({access})") };
+    tracing::error!(
+        tid,
+        mode,
+        kind,
+        pipeline = %key,
+        blob = name,
+        shaders = %shaders,
+        exception = %format_args!("{:#010x}", fault.code),
+        at = %at,
+        access = %access,
+        "host pipeline: driver shader compiler fault caught by LARP_COMPILER_GUARD; skipping pipeline"
+    );
+    flush_compile_line(&format!(
+        "pipeline-compile-CRASH tid={tid} mode={mode} kind={kind} pipeline={key} blob={name} shaders={shaders} code={:#010x} at={at}{access_suffix}",
+        fault.code
+    ));
+    Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
 }
 
 /// A creation of this thread, listed in [`CALLS`] until dropped.
@@ -463,6 +672,7 @@ pub(crate) fn pipeline(
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
+    let kind_name = kind;
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
@@ -470,7 +680,7 @@ pub(crate) fn pipeline(
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Some(&blob))
+                invoke_create(name, kind_name, "load", || create(Some(&blob)))
             };
             match made {
                 Ok(pso) => {
@@ -517,7 +727,7 @@ pub(crate) fn pipeline(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        invoke_create(name, kind_name, "make", || create(None))?
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
@@ -739,4 +949,39 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod seh_tests {
+    use super::*;
+
+    #[test]
+    fn seh_guard_passes_normal_return() {
+        unsafe extern "C" fn ok_fn(ctx: *mut std::ffi::c_void) {
+            unsafe { *ctx.cast::<u32>() = 42 };
+        }
+        let mut out = 0u32;
+        let mut fault = SehFault::default();
+        let ok = unsafe { larp_seh_call(ok_fn, (&raw mut out).cast(), &raw mut fault) };
+        assert_eq!(ok, 1);
+        assert_eq!(out, 42);
+        assert_eq!(fault.code, 0);
+    }
+
+    #[cfg(target_env = "msvc")]
+    #[test]
+    fn seh_guard_catches_null_read_access_violation() {
+        unsafe extern "C" fn null_read(ctx: *mut std::ffi::c_void) {
+            let p = ctx as *const u64;
+            // Deliberate volatile read at 0x8 to simulate amdxc64 null deref.
+            let _ = unsafe { std::ptr::read_volatile(p.byte_add(8)) };
+        }
+        let mut fault = SehFault::default();
+        let ok = unsafe { larp_seh_call(null_read, std::ptr::null_mut(), &raw mut fault) };
+        assert_eq!(ok, 0);
+        assert_eq!(fault.code, 0xC000_0005);
+        assert_eq!(fault.access_kind, 0);
+        assert_eq!(fault.access_address, 0x8);
+        assert_ne!(fault.address, 0);
+    }
 }

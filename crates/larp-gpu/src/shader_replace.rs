@@ -547,6 +547,16 @@ fn views_text(views: &[View]) -> String {
         .join(" ")
 }
 
+/// Whether a container binds the raw-view shift table (`t<SLOT_SHIFTS> space1`).
+fn reads_shifts(bindings: &[Binding]) -> bool {
+    bindings.iter().any(|b| {
+        b.kind == 4
+            && !b.structure
+            && b.space == ROOT_CBV_SPACE
+            && (b.lower..=b.upper).contains(&u32::from(SLOT_SHIFTS))
+    })
+}
+
 /// Whether a container binds the positions' pool (`u<SLOT_POOL> space1`).
 fn reads_positions(file: &File) -> bool {
     file.bindings.iter().any(|b| {
@@ -602,7 +612,7 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
-    let with = match with_views(host, &file.views) {
+    let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -615,6 +625,12 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    // Translated table-bound shaders unpack raw-view shifts from SLOT_TABLES
+    // and no longer declare SLOT_SHIFTS; keep declaring it for replacements
+    // that still bind it.
+    if reads_shifts(&file.bindings) && !with.root_srvs.contains(&SLOT_SHIFTS) {
+        with.root_srvs.push(SLOT_SHIFTS);
+    }
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)

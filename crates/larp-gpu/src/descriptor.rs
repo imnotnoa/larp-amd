@@ -378,6 +378,16 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// Drop mirrors of released views into a superseded alias pool. The submitter
+/// has drained the previous flights and holds the submission lock.
+pub(crate) fn reclaim_pool_views(before: u64, ended: Option<&[u32]>) -> usize {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps.iter().filter_map(|&(_, _, h)| {
+        // SAFETY: registered heaps are live under the registry's read lock.
+        unsafe { &*(h as *const Heap) }.host.get()?.as_ref()
+    }).map(|host| host.reclaim_pool_views(before, ended)).sum()
+}
+
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;

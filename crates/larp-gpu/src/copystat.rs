@@ -675,6 +675,14 @@ fn log_memory() {
     let textures = [0, 1].map(|i| crate::resource::HOST_TEXTURES[i].load(Relaxed));
     let made: Vec<u64> = crate::host::MADE.iter().map(|m| m.load(Relaxed)).collect();
     let windows = crate::shadow::windows();
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let [(card, card_cap), (upload, upload_cap), (readback, readback_cap), (shared, shared_cap)] =
+            crate::heaps::occupancy();
+        tracing::debug!(
+            "placed heap live/capacity MiB: card {:.0}/{:.0}, upload {:.0}/{:.0}, readback {:.0}/{:.0}, shared {:.0}/{:.0}",
+            mb(card), mb(card_cap), mb(upload), mb(upload_cap), mb(readback), mb(readback_cap), mb(shared), mb(shared_cap),
+        );
+    }
     let textures_now = crate::resource::census();
     let census = textures_now.counts;
     let copies_made = crate::resource::COPIES_MADE.load(Relaxed);
