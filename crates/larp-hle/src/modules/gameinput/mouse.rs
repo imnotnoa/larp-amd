@@ -3990,11 +3990,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
-    let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
+    let sitting = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
         crate::vehicle::seat()
     } else {
         crate::vehicle::Seat::None
     };
+    // The seat's keys only while the title runs that seat's own controls (its
+    // gas, brake, throttle): the hospital wheelchair's driver gets the on-foot
+    // keys, as the title reads the triggers there for the guns (#1977, #5042).
+    let seat = crate::vehicle::keys_seat(sitting);
     let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
@@ -5291,6 +5295,40 @@ mod tests {
         let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, true, false, false);
         assert_ne!(buttons & A, 0, "Space should press A handbrake while driving");
         assert_eq!(buttons & X, 0, "Space must not also trigger on-foot X binding");
+    }
+
+    /// "Discharged" (#1977, #5042): the player drives the hospital wheelchair (a
+    /// car's type) and the title reads no gas or brake there
+    /// (`vehicle::keys_seat`), but the guns on the triggers. With the wheel's
+    /// keys LMB pressed RB and RMB nothing, so the mouse did not shoot; with the
+    /// on-foot keys LMB is RT and RMB LT. In a car (its gas live) LMB stays RB.
+    #[test]
+    fn a_seat_whose_controls_the_title_does_not_run_shoots_on_the_triggers() {
+        use crate::vehicle::{Seat, keys_seat_of};
+        let cfg = default_bindings();
+        // As `mnk_pad` makes them from the seat whose keys apply.
+        let pad = |live: Option<bool>, mb: u32| {
+            let driving = keys_seat_of(Seat::Driver, live) == Seat::Driver;
+            let mut buttons = eval_buttons(&cfg, &[], mb, driving, false, false);
+            let mut lt = trigger_for_seat(&[], mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, false, &cfg.flight);
+            let mut rt = trigger_for_seat(&[], mb, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight);
+            let mut ly = 0.0;
+            if driving {
+                apply_driving_overrides(&cfg, &[], mb, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            }
+            (buttons, lt, rt)
+        };
+        // The wheelchair: none of the seat's own inputs live.
+        let (buttons, _, rt) = pad(Some(false), MB_LEFT);
+        assert_eq!(rt, 1.0, "LMB fires (RT)");
+        assert_eq!(buttons & RIGHT_SHOULDER, 0);
+        assert_eq!(pad(Some(false), MB_RIGHT).1, 1.0, "RMB aims (LT)");
+        // A car: its gas live; and unread: the wheel's keys, as before.
+        for live in [Some(true), None] {
+            let (buttons, _, rt) = pad(live, MB_LEFT);
+            assert_ne!(buttons & RIGHT_SHOULDER, 0, "LMB is RB at the wheel");
+            assert_eq!(rt, 0.0);
+        }
     }
 
     #[test]
